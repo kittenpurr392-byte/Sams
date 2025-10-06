@@ -1,0 +1,88 @@
+env:
+  IDF_PATH: /home/gitpod/esp/esp-idf
+  IDF_TOOLS_PATH: /home/gitpod/.espressif
+  IDF_TARGET: esp32
+
+tasks:
+  - init: |
+      # Update and install prerequisites
+      sudo apt update && sudo apt install -y git wget flex bison gperf python3 python3-pip python3-venv cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
+      # Create and populate esp directory
+      mkdir -p ~/esp
+      cd ~/esp
+      git clone --recursive https://github.com/espressif/esp-idf.git
+      cd esp-idf
+      git checkout release/v5.3
+      git submodule update --init --recursive
+      ./install.sh esp32
+      # Source environment
+      . ./export.sh
+      echo "source ~/esp/esp-idf/export.sh" >> ~/.bashrc
+      # Create ULP project
+      mkdir -p ~/ulp_project
+      cd ~/ulp_project
+      idf.py create-project ulp_task
+      cd ulp_task
+      echo "CONFIG_ULP_COPROC_ENABLED=y" >> sdkconfig.defaults
+      echo "CONFIG_ULP_COPROC_RESERVE_MEM=512" >> sdkconfig.defaults
+      idf.py set-target esp32
+      # Create ULP source file
+      mkdir -p components/ulp
+      cat > components/ulp/ulp_task.S << 'EOF'
+#include "soc/rtc_cntl_reg.h"
+#include "soc/soc_ulp.h"
+
+  .global entry
+entry:
+  move r3, 0        # Clear r3
+  ld r0, r3, 0      # Load value from memory (example task)
+  add r0, r0, 1     # Increment value
+  st r0, r3, 0      # Store back to memory
+  halt              # Stop ULP until next wake
+EOF
+      # Update CMakeLists.txt for ULP
+      cat >> CMakeLists.txt << 'EOF'
+
+# ULP configuration
+set(ULP_APP_NAME ulp_${PROJECT_NAME})
+set(ULP_S_SOURCES "components/ulp/ulp_task.S")
+set(ULP_EXP_DEP_NAMES "ulp")
+include($ENV{IDF_PATH}/tools/cmake/ulp.cmake)
+ulp_embed_binary(${ULP_APP_NAME} "${ULP_S_SOURCES}" "${ULP_EXP_DEP_NAMES}")
+EOF
+      # Create main.c to initialize ULP during deep sleep
+      cat > main/main.c << 'EOF'
+#include <stdio.h>
+#include "esp_sleep.h"
+#include "esp_log.h"
+#include "ulp_main.h"
+#include "driver/rtc_io.h"
+
+extern const uint8_t ulp_main_bin_start[] asm("_binary_ulp_main_bin_start");
+extern const uint8_t ulp_main_bin_end[] asm("_binary_ulp_main_bin_end");
+
+static void init_ulp_program(void) {
+    esp_err_t err = ulp_load_binary(0, ulp_main_bin_start, (ulp_main_bin_end - ulp_main_bin_start) / sizeof(uint32_t));
+    if (err != ESP_OK) {
+        ESP_LOGE("ULP", "Failed to load ULP binary: %s", esp_err_to_name(err));
+        return;
+    }
+    ulp_run(&ulp_entry - RTC_SLOW_MEM);
+}
+
+void app_main(void) {
+    ESP_LOGI("MAIN", "Starting ULP and entering deep sleep");
+    init_ulp_program();
+    esp_sleep_enable_timer_wakeup(10000000); // Wake after 10 seconds
+    esp_deep_sleep_start();
+}
+EOF
+    command: |
+      cd ~/ulp_project/ulp_task
+      idf.py build
+      code .
+
+vscode:
+  extensions:
+    - espressif.espressif-idf
+    - ms-vscode.cpptools
